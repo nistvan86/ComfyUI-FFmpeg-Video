@@ -415,7 +415,7 @@ def _parse_frame_rate(rate_str):
 def get_video_info(video_path):
     """
     Probe a video file and return a dict with:
-      width, height, fps, duration, frame_count, codec, sar
+      width, height, fps, duration, frame_count, codec, codec_tag, pix_fmt, sar, audio_codec
     """
     probe = ffmpeg.probe(video_path)
 
@@ -438,6 +438,10 @@ def get_video_info(video_path):
     if frame_count == 0 and fps > 0 and duration > 0:
         frame_count = int(round(duration * fps))
 
+    audio_codec = next(
+        (stream.get("codec_name", "") for stream in probe.get("streams", []) if stream.get("codec_type") == "audio"),
+        "",
+    )
     return {
         "width": int(video_stream["width"]),
         "height": int(video_stream["height"]),
@@ -445,8 +449,38 @@ def get_video_info(video_path):
         "duration": duration,
         "frame_count": frame_count,
         "codec": video_stream.get("codec_name", "unknown"),
+        "codec_tag": video_stream.get("codec_tag_string"),
+        "pix_fmt": video_stream.get("pix_fmt") or "",
         "sar": video_stream.get("sample_aspect_ratio") or "1:1",
+        "audio_codec": audio_codec,
     }
+
+
+def video_output_suffix(info, audio_codec="aac"):
+    if info["codec"] == "prores":
+        return ".mov"
+    if audio_codec == "copy":
+        audio_codec = info["audio_codec"]
+    return ".mkv" if audio_codec.startswith("pcm_") else ".mp4"
+
+
+def video_encode_options(info, h264_crf):
+    pix_fmt = info["pix_fmt"]
+    if info["codec"] == "prores":
+        profile = {"apco": 0, "apcs": 1, "apcn": 2, "apch": 3, "ap4h": 4, "ap4x": 5}.get(info["codec_tag"])
+        if pix_fmt.startswith(("yuv444", "yuva444")):
+            pix_fmt = "yuva444p10le" if pix_fmt.startswith("yuva") else "yuv444p10le"
+            profile = profile if profile in (4, 5) else 4
+        else:
+            pix_fmt = "yuv422p10le"
+            profile = profile if profile in (0, 1, 2, 3) else 3
+        return {"vcodec": "prores_ks", "profile:v": profile, "pix_fmt": pix_fmt}
+    if info["codec"] == "av1":
+        pix_fmt = "yuv420p10le" if pix_fmt == "yuv420p10le" else "yuv420p"
+        return dict(vcodec="libsvtav1", preset=8, crf=24, pix_fmt=pix_fmt)
+    if info["codec"] != "h264" or pix_fmt not in ("yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le"):
+        pix_fmt = "yuv420p"
+    return dict(vcodec="libx264", preset="medium", crf=h264_crf, pix_fmt=pix_fmt)
 
 
 def get_audio_info(audio_path):
@@ -645,7 +679,7 @@ def get_video_details(video_path):
 # Audio save (AUDIO type -> WAV)
 # ---------------------------------------------------------------------------
 
-def save_audio_to_wav(audio_input, output_path):
+def save_audio_to_wav(audio_input, output_path, sample_width=2):
     """
     Save a ComfyUI AUDIO type input to a WAV file.
 
@@ -672,9 +706,11 @@ def save_audio_to_wav(audio_input, output_path):
         n_channels = 1
         waveform = waveform[np.newaxis, :]
 
-    # Clamp and convert to int16
     waveform = np.clip(waveform, -1.0, 1.0)
-    waveform = (waveform * 32767).astype(np.int16)
+    if sample_width == 4:
+        waveform = (waveform.astype(np.float64) * 2147483647).astype("<i4")
+    else:
+        waveform = (waveform * 32767).astype("<i2")
 
     # Interleave for WAV (T, C)
     if n_channels > 1:
@@ -682,7 +718,7 @@ def save_audio_to_wav(audio_input, output_path):
 
     with wave.open(output_path, "w") as wav:
         wav.setnchannels(n_channels)
-        wav.setsampwidth(2)  # 16-bit
+        wav.setsampwidth(sample_width)
         wav.setframerate(sample_rate)
         wav.writeframes(waveform.tobytes())
 

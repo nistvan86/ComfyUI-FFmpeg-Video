@@ -51,6 +51,8 @@ from .video_utils import (
     create_video_output,
     build_resize_graph,
     resolve_video,
+    video_encode_options,
+    video_output_suffix,
     _channel_layout_name,
 )
 
@@ -112,7 +114,13 @@ class VideoConcat:
                         ),
                     },
                 ),
-            }
+            },
+            "optional": {
+                "audio_codec": (
+                    ["aac", "pcm_s24le"],
+                    {"default": "aac", "tooltip": "PCM saves uncompressed 24-bit audio."},
+                ),
+            },
         }
 
     RETURN_TYPES = ("VIDEO",)
@@ -122,13 +130,13 @@ class VideoConcat:
     DESCRIPTION = (
         "Concatenate two videos with optional transition. "
         "Audio is concatenated with matching transition. "
-        "Uses FFmpeg stream filters to keep memory usage flat."
+        "Encodes using the extend video's codec for H.264, AV1, and ProRes."
     )
 
     # ------------------------------------------------------------------
 
     def concat(self, source_video, extend_video, overlap, overlap_type,
-               audio_sample_rate):
+               audio_sample_rate, audio_codec="aac"):
         check_ffmpeg()
 
         # --- resolve file paths ---------------------------------------
@@ -138,6 +146,8 @@ class VideoConcat:
         # --- probe video metadata -------------------------------------
         src = get_video_info(source_path)
         ext = get_video_info(extend_path)
+        encode_options = video_encode_options(ext, h264_crf=23)
+        pix_fmt = encode_options["pix_fmt"]
 
         # --- resolution check -----------------------------------------
         if src["width"] != ext["width"] or src["height"] != ext["height"]:
@@ -205,47 +215,33 @@ class VideoConcat:
         else:
             extend_v = extend_input.video
 
-        if overlap == 0:
-            # ---- simple concat (no transition) -----------------------
-            s = ffmpeg.filter(source_input.video, "setpts", "PTS-STARTPTS")
-            e = ffmpeg.filter(extend_v, "setpts", "PTS-STARTPTS")
-            s = ffmpeg.filter(s, "format", pix_fmts="yuv420p")
-            e = ffmpeg.filter(e, "format", pix_fmts="yuv420p")
-            video = ffmpeg.concat(s, e, v=1, a=0)
-
-        elif overlap_type == "cut_source":
-            # ---- trim last N frames of source, then concat ------------
-            trim_dur = src["duration"] - overlap_duration
-            s = ffmpeg.filter(source_input.video, "trim", duration=trim_dur)
-            s = ffmpeg.filter(s, "setpts", "PTS-STARTPTS")
-            s = ffmpeg.filter(s, "format", pix_fmts="yuv420p")
-
-            e = ffmpeg.filter(extend_v, "setpts", "PTS-STARTPTS")
-            e = ffmpeg.filter(e, "format", pix_fmts="yuv420p")
-
-            video = ffmpeg.concat(s, e, v=1, a=0)
-
-        elif overlap_type == "cut_extend":
-            # ---- trim first N frames of extend, then concat -----------
-            s = ffmpeg.filter(source_input.video, "setpts", "PTS-STARTPTS")
-            s = ffmpeg.filter(s, "format", pix_fmts="yuv420p")
-
-            e = ffmpeg.filter(extend_v, "trim", start=overlap_duration)
-            e = ffmpeg.filter(e, "setpts", "PTS-STARTPTS")
-            e = ffmpeg.filter(e, "format", pix_fmts="yuv420p")
-
-            video = ffmpeg.concat(s, e, v=1, a=0)
-
-        else:
+        source_v = source_input.video
+        if overlap > 0 and overlap_type not in ("cut_source", "cut_extend"):
             # ---- linear crossfade via xfade ---------------------------
             offset = src["duration"] - overlap_duration
+            # xfade needs full chroma resolution. Keep the output bit depth.
+            fade_fmt = pix_fmt.replace("420", "444").replace("422", "444")
+            source_v = ffmpeg.filter(source_v, "format", pix_fmts=fade_fmt)
+            extend_v = ffmpeg.filter(extend_v, "format", pix_fmts=fade_fmt)
+            s = ffmpeg.filter(source_v, "settb", "AVTB")
+            e = ffmpeg.filter(extend_v, "settb", "AVTB")
             video = ffmpeg.filter(
-                [source_input.video, extend_v],
+                [s, e],
                 "xfade",
                 transition="fade",
                 duration=overlap_duration,
                 offset=offset,
             )
+        else:
+            if overlap > 0 and overlap_type == "cut_source":
+                source_v = ffmpeg.filter(source_v, "trim", duration=src["duration"] - overlap_duration)
+            elif overlap > 0 and overlap_type == "cut_extend":
+                extend_v = ffmpeg.filter(extend_v, "trim", start=overlap_duration)
+            s = ffmpeg.filter(source_v, "setpts", "PTS-STARTPTS")
+            e = ffmpeg.filter(extend_v, "setpts", "PTS-STARTPTS")
+            s = ffmpeg.filter(s, "format", pix_fmts=pix_fmt)
+            e = ffmpeg.filter(e, "format", pix_fmts=pix_fmt)
+            video = ffmpeg.concat(s, e, v=1, a=0)
 
         # --- audio filter graph ---------------------------------------
         audio = None
@@ -311,26 +307,20 @@ class VideoConcat:
                 audio = ffmpeg.concat(src_a, ext_a, v=0, a=1)
 
         # --- encode ---------------------------------------------------
-        output_path = get_temp_path(".mp4")
+        output_path = get_temp_path(video_output_suffix(ext, audio_codec if has_any_audio else "aac"))
 
         if audio is not None:
             out = ffmpeg.output(
                 video, audio,
                 output_path,
-                vcodec="libx264",
-                preset="medium",
-                crf=23,
-                pix_fmt="yuv420p",
-                acodec="aac",
+                acodec=audio_codec,
+                **encode_options,
             )
         else:
             out = ffmpeg.output(
                 video,
                 output_path,
-                vcodec="libx264",
-                preset="medium",
-                crf=23,
-                pix_fmt="yuv420p",
+                **encode_options,
             )
 
         try:
@@ -379,6 +369,10 @@ class VideoAddAudio:
                         "tooltip": "Path to an audio file (used when no AUDIO input is connected).",
                     },
                 ),
+                "audio_codec": (
+                    ["aac", "pcm_s24le"],
+                    {"default": "aac", "tooltip": "PCM saves uncompressed 24-bit audio."},
+                ),
             },
         }
 
@@ -393,7 +387,7 @@ class VideoAddAudio:
 
     # ------------------------------------------------------------------
 
-    def add_audio(self, video, align, audio=None, audio_file=""):
+    def add_audio(self, video, align, audio=None, audio_file="", audio_codec="aac"):
         check_ffmpeg()
 
         # --- resolve video path ---------------------------------------
@@ -407,7 +401,7 @@ class VideoAddAudio:
 
         if audio is not None:
             audio_path = get_temp_path(".wav")
-            save_audio_to_wav(audio, audio_path)
+            save_audio_to_wav(audio, audio_path, sample_width=4 if audio_codec == "pcm_s24le" else 2)
             is_temp_audio = True
         elif audio_file and audio_file.strip():
             audio_path = audio_file.strip()
@@ -424,7 +418,7 @@ class VideoAddAudio:
         audio_duration = ainfo["duration"]
 
         # --- determine output path early ------------------------------
-        output_path = get_temp_path(".mp4")
+        output_path = get_temp_path(video_output_suffix(vinfo, audio_codec))
 
         # --- build filter graph ---------------------------------------
         video_input = ffmpeg.input(video_path)
@@ -439,7 +433,7 @@ class VideoAddAudio:
                     video_input.video, audio_input.audio,
                     output_path,
                     vcodec="copy",
-                    acodec="aac",
+                    acodec=audio_codec,
                     **{"shortest": None},
                 )
             else:
@@ -447,7 +441,7 @@ class VideoAddAudio:
                     video_input.video, audio_input.audio,
                     output_path,
                     vcodec="copy",
-                    acodec="aac",
+                    acodec=audio_codec,
                 )
 
         else:  # end alignment
@@ -470,7 +464,7 @@ class VideoAddAudio:
                 video_input.video, a,
                 output_path,
                 vcodec="copy",
-                acodec="aac",
+                acodec=audio_codec,
             )
 
         # --- run ffmpeg -----------------------------------------------
@@ -770,7 +764,13 @@ class VideoResize:
                                    "treated as 2.",
                     },
                 ),
-            }
+            },
+            "optional": {
+                "audio_codec": (
+                    ["copy", "aac", "pcm_s24le"],
+                    {"default": "copy", "tooltip": "Copy keeps the source audio codec when possible. PCM saves uncompressed 24-bit audio."},
+                ),
+            },
         }
 
     RETURN_TYPES = ("VIDEO",)
@@ -788,7 +788,7 @@ class VideoResize:
     # ------------------------------------------------------------------
 
     def resize(self, video, width, height, upscale_method, keep_proportion,
-               pad_color, crop_position, divisible_by):
+               pad_color, crop_position, divisible_by, audio_codec="copy"):
         check_ffmpeg()
 
         # --- resolve the video file + lazy trim window -------------------
@@ -824,7 +824,7 @@ class VideoResize:
             divisible_by=divisible_by,
         )
 
-        output_path = get_temp_path(".mp4")
+        output_path = get_temp_path(video_output_suffix(info, audio_codec if has_audio else "aac"))
 
         # Anamorphic sources (SAR != 1:1) would look distorted after a plain
         # scale, so reset the pixel aspect ratio to square pixels.
@@ -834,7 +834,7 @@ class VideoResize:
 
         # --- assemble the output spec ---------------------------------
         # "copy" keeps the source audio untouched; it is retried with AAC
-        # in case the source codec cannot be stored in an MP4 container.
+        # in case the source codec cannot be stored in the output container.
         out_args = {}
         if duration > 0:
             out_args["t"] = duration
@@ -845,11 +845,8 @@ class VideoResize:
                     stream,
                     *([video_input.audio] if has_audio else []),
                     output_path,
-                    vcodec="libx264",
-                    preset="medium",
-                    crf=18,
-                    pix_fmt="yuv420p",
                     acodec=acodec,
+                    **video_encode_options(info, h264_crf=18),
                     **out_args,
                 )
             else:
@@ -863,7 +860,9 @@ class VideoResize:
                 )
             return spec
 
-        specs = [_spec("copy"), _spec("aac")] if has_audio else [_spec("aac")]
+        specs = [_spec(audio_codec)]
+        if has_audio and audio_codec == "copy":
+            specs.append(_spec("aac"))
 
         last_error = None
         for spec in specs:
